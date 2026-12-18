@@ -20,7 +20,7 @@ from apps.documents.models import (
 )
 from apps.documents.rerankers import RerankerError, VoyageReranker
 from apps.documents.views import _queue_document_source_sync
-from apps.files.models import File, FilePurpose
+from apps.files.models import File, FileChunkEmbedding, FilePurpose
 from apps.service_providers.llm_service.index_managers import OpenAILocalIndexManager
 from apps.service_providers.models import LlmProviderTypes
 from apps.utils.factories.documents import CollectionFactory, CollectionFileFactory, DocumentSourceFactory
@@ -318,6 +318,20 @@ class TestDeleteCollectionFile:
             # Verify file still exists
             file.refresh_from_db()
             assert file.is_archived is False
+
+    def test_delete_collection_file_cross_team_returns_404(self, team_with_user, client):
+        """A user from another team cannot delete a collection file by guessing the collection id."""
+        other_team = TeamWithUsersFactory.create()
+        collection = CollectionFactory.create(team=other_team, is_index=False)
+        file = FileFactory.create(team=other_team)
+        CollectionFile.objects.create(collection=collection, file=file)
+
+        client.force_login(team_with_user.members.first())
+        url = reverse("documents:delete_collection_file", args=[team_with_user.slug, collection.id, file.id])
+        response = client.post(url)
+
+        assert response.status_code == 404
+        assert CollectionFile.objects.filter(collection=collection, file=file).exists() is True
 
 
 @pytest.mark.django_db()
@@ -736,6 +750,32 @@ class TestIndexFailureReason:
         collection_file.refresh_from_db()
         assert collection_file.status == FileStatus.PENDING
         assert collection_file.failure_reason == ""
+
+    def test_retry_failed_uploads_cross_team_returns_404(self, collection, client):
+        """A user from another team cannot retry failed uploads or wipe embeddings for another team's collection."""
+        other_team = TeamWithUsersFactory.create()
+        collection_file = CollectionFileFactory.create(
+            collection=collection,
+            status=FileStatus.FAILED,
+            failure_reason="ValueError: Error code: 401 - Incorrect API key provided",
+        )
+        chunk = FileChunkEmbeddingFactory.create(
+            team=collection.team,
+            collection=collection,
+            file=collection_file.file,
+        )
+        client.force_login(other_team.members.first())
+
+        url = reverse("documents:retry_failed_uploads", args=[other_team.slug, collection.id])
+        with mock.patch("apps.documents.tasks.index_collection_files_task.delay") as mock_delay:
+            response = client.post(url)
+
+        assert response.status_code == 404
+        mock_delay.assert_not_called()
+        collection_file.refresh_from_db()
+        assert collection_file.status == FileStatus.FAILED
+        assert collection_file.failure_reason == "ValueError: Error code: 401 - Incorrect API key provided"
+        assert FileChunkEmbedding.objects.filter(id=chunk.id).exists() is True
 
     def test_status_endpoint_renders_the_failure_reason(self, collection, client):
         """The status poll is what repaints the badge, so the reason has to ride along with it,

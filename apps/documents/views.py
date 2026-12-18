@@ -513,7 +513,10 @@ def add_collection_files(request, team_slug: str, pk: int):
 @transaction.atomic()
 def delete_collection_file_view(request, team_slug: str, pk: int, file_id: int):
     collection_file = get_object_or_404(
-        CollectionFile.objects.select_related("collection", "file"), collection_id=pk, file_id=file_id
+        CollectionFile.objects.select_related("collection", "file"),
+        collection_id=pk,
+        collection__team=request.team,
+        file_id=file_id,
     )
     delete_collection_file(collection_file)
     messages.success(request, "File removed from collection")
@@ -799,7 +802,10 @@ class DeleteCollection(LoginAndTeamRequiredMixin, PermissionRequiredMixin, View)
 @permission_required("documents.change_collection", raise_exception=True)
 def retry_failed_uploads(request, team_slug: str, pk: int):
     """Re-index every failed file in a collection, discarding what the failed attempt left behind."""
-    queryset = CollectionFile.objects.filter(collection_id=pk, status=FileStatus.FAILED)
+    collection = get_object_or_404(Collection, id=pk, team=request.team)
+    queryset = CollectionFile.objects.filter(
+        collection=collection, collection__team=request.team, status=FileStatus.FAILED
+    )
     collection_file_ids = list(queryset.values_list("id", flat=True))
     failed_file_ids = list(queryset.values_list("file_id", flat=True))
 
@@ -807,7 +813,7 @@ def retry_failed_uploads(request, team_slug: str, pk: int):
     # discard them before re-indexing or the retry stacks fresh chunks on top of stale ones.
     # Scoped to failed files deliberately: `FileChunkEmbedding.working_version` cascades, so
     # deleting a healthy file's chunks would take a published version's copies with it.
-    FileChunkEmbedding.objects.filter(collection_id=pk, file_id__in=failed_file_ids).delete()
+    FileChunkEmbedding.objects.filter(collection=collection, file_id__in=failed_file_ids).delete()
 
     # The reason describes the attempt being replaced, so it goes out with the stale chunks.
     queryset.update(status=FileStatus.PENDING, failure_reason="")
